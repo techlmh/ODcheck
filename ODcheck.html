@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>문서 변동사항 탐지기</title>
+<style>
+body{font-family:system-ui,"Malgun Gothic",sans-serif;margin:0 auto;max-width:1400px;padding:16px;color:#222;background:#fff}
+#drop{border:2px dashed #999;border-radius:8px;padding:24px;text-align:center}
+#drop.over{background:#eef4ff;border-color:#36c}
+.controls{display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin:12px 0}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.pair>div{min-width:0}
+canvas{max-width:100%;height:auto;border:1px solid #ccc;display:block;margin-bottom:6px}
+.card{border-top:1px solid #ddd;padding:8px 0}
+del{color:#c00}ins{color:#06c;text-decoration:none;font-weight:bold}
+@media(max-width:700px){.pair{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<h1>📑 문서 변동사항 탐지기</h1>
+<div id="drop">
+  <p><b>좌우 병합 캡처 1장</b>(왼쪽 원본, 오른쪽 수정) 또는 <b>원본·수정본 2장</b>을 선택하세요.<br>
+  끌어다 놓거나, 캡처 후 Ctrl+V로 붙여넣어도 됩니다. 2장은 원본을 먼저 넣으세요.</p>
+  <input type="file" id="file" accept="image/png,image/jpeg" multiple>
+</div>
+<div class="controls">
+  <label>노이즈 허용도 <input type="range" id="tol" min="2" max="10" value="4"> <output id="tolv">4</output></label>
+  <button id="swap" hidden>원본↔수정본 바꾸기</button>
+  <button id="ocr" hidden>글자 읽기(OCR, 인터넷 필요)</button>
+  <button id="reset">다시 시작</button>
+</div>
+<p id="status" role="status">이미지는 이 브라우저 안에서만 비교하며 어디로도 전송하지 않습니다.</p>
+<div id="result"></div>
+
+<script id="engine">
+const INK_LEVEL=190, BOLD_RATIO=1.15, COLOR_DISTANCE=80;
+// img: {data: RGBA, width, height}
+
+function splitPages(img){
+  const {data,width:w,height:h}=img, runs=[];
+  let start=-1;
+  for(let x=0;x<=w;x++){
+    let paper=false;
+    if(x<w){
+      let n=0;
+      for(let y=0;y<h;y++){const i=(y*w+x)*4; if(.299*data[i]+.587*data[i+1]+.114*data[i+2]>250.5) n++;}
+      paper=n>h*.5;
+    }
+    if(paper&&start<0) start=x;
+    if(!paper&&start>=0){ if(x-start>w*.2) runs.push([start,x]); start=-1; }
+  }
+  if(runs.length>=2){
+    const two=runs.sort((a,b)=>(b[1]-b[0])-(a[1]-a[0])).slice(0,2).sort((a,b)=>a[0]-b[0]);
+    return {boxes:two.map(([a,b])=>[a,b-a]),found:true};
+  }
+  const m=w>>1;
+  return {boxes:[[0,m],[m,w-m]],found:false};
+}
+
+// 8방향 연결 요소
+function components(m,w,h){
+  const label=new Int32Array(w*h), list=[], stack=[];
+  for(let p=0;p<w*h;p++){
+    if(!m[p]||label[p]) continue;
+    const id=list.length+1; let x1=w,y1=h,x2=0,y2=0;
+    label[p]=id; stack.push(p);
+    while(stack.length){
+      const q=stack.pop(), x=q%w, y=(q-x)/w;
+      x1=Math.min(x1,x);y1=Math.min(y1,y);x2=Math.max(x2,x);y2=Math.max(y2,y);
+      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+        const nx=x+dx, ny=y+dy, r=ny*w+nx;
+        if(nx>=0&&ny>=0&&nx<w&&ny<h&&m[r]&&!label[r]){label[r]=id;stack.push(r);}
+      }
+    }
+    list.push({id,x:x1,y:y1,w:x2-x1+1,h:y2-y1+1});
+  }
+  return {label,list};
+}
+
+function extractWords(img){
+  const {data,width:w,height:h}=img, raw=new Uint8Array(w*h);
+  for(let p=0;p<w*h;p++) raw[p]=(.299*data[p*4]+.587*data[p*4+1]+.114*data[p*4+2]<INK_LEVEL-.5)?1:0;
+  // 긴 가로선(60px 이상)·세로선(40px 이상) 제거
+  const ink=raw.slice();
+  const erase=(outer,inner,index,min)=>{
+    for(let a=0;a<outer;a++){
+      let s=-1;
+      for(let b=0;b<=inner;b++){
+        const on=b<inner&&raw[index(a,b)];
+        if(on&&s<0) s=b;
+        if(!on&&s>=0){ if(b-s>=min) for(let k=s;k<b;k++) ink[index(a,k)]=0; s=-1; }
+      }
+    }
+  };
+  erase(h,w,(y,x)=>y*w+x,60); erase(w,h,(x,y)=>y*w+x,40);
+
+  const heights=components(ink,w,h).list.map(c=>c.h).filter(v=>v>=8).sort((a,b)=>a-b);
+  if(!heights.length) return [];
+  const charH=Math.floor(heights[Math.floor((heights.length-1)*.75)]);
+
+  const kh=Math.max(3,Math.floor(charH*.5)), up=kh>>1, dil=new Uint8Array(w*h);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    if(!ink[y*w+x]) continue;
+    for(let dy=-(kh-1-up);dy<=up;dy++)for(let dx=-1;dx<=1;dx++){
+      const nx=x+dx, ny=y+dy;
+      if(nx>=0&&ny>=0&&nx<w&&ny<h) dil[ny*w+nx]=1;
+    }
+  }
+  const {label,list}=components(dil,w,h), words=[];
+  for(const g of list){
+    const on=(x,y)=>ink[y*w+x]&&label[y*w+x]===g.id;
+    let s=-1;
+    for(let x=g.x;x<=g.x+g.w;x++){
+      let col=false;
+      if(x<g.x+g.w) for(let y=g.y;y<g.y+g.h;y++) if(on(x,y)){col=true;break;}
+      if(col&&s<0) s=x;
+      if(col||s<0) continue;
+      let top=h, bottom=0, count=0; const color=[0,0,0];
+      for(let y=g.y;y<g.y+g.h;y++)for(let c=s;c<x;c++) if(on(c,y)){
+        top=Math.min(top,y); bottom=Math.max(bottom,y); count++;
+        for(let k=0;k<3;k++) color[k]+=data[(y*w+c)*4+k];
+      }
+      if(count>=3){
+        const bw=x-s, bh=bottom-top+1, m=new Uint8Array(bw*bh);
+        for(let y=0;y<bh;y++)for(let c=0;c<bw;c++) m[y*bw+c]=on(s+c,top+y)?1:0;
+        words.push({x:s,y:top,w:bw,h:bh,m,n:count,color:color.map(v=>v/count)});
+      }
+      s=-1;
+    }
+  }
+  return readingOrder(words,charH);
+}
+
+function readingOrder(words,charH){
+  const rows=[], small=v=>v.h<charH*.6?1:0;
+  for(const v of [...words].sort((a,b)=>small(a)-small(b)||a.y-b.y)){
+    const top=v.y, bottom=v.y+v.h, overlap=r=>Math.min(bottom,r.bottom)-Math.max(top,r.top);
+    let best=null;
+    for(const r of rows) if(!best||overlap(r)>overlap(best)) best=r;
+    if(best&&overlap(best)>=.5*Math.min(v.h,best.bottom-best.top)) best.words.push(v);
+    else rows.push({top,bottom,words:[v]});
+  }
+  return rows.sort((a,b)=>a.top-b.top).flatMap(r=>r.words.sort((a,b)=>a.x-b.x));
+}
+
+// 1~2px 밀어 맞춘 뒤 5x5 창 안의 최대 불일치 픽셀 수
+function mismatch(a,b){
+  if(Math.abs(a.h-b.h)>2||Math.abs(a.w-b.w)>2) return 99;
+  const w=Math.max(a.w,b.w)+4, h=Math.max(a.h,b.h)+4;
+  const place=(s,dx,dy)=>{const c=new Uint8Array(w*h);for(let y=0;y<s.h;y++)for(let x=0;x<s.w;x++)c[(y+dy)*w+x+dx]=s.m[y*s.w+x];return c;};
+  const ca=place(a,2,2); let best=null, total=Infinity;
+  for(let dy=0;dy<5;dy++)for(let dx=0;dx<5;dx++){
+    if(dy+b.h>h||dx+b.w>w) continue;
+    const x=place(b,dx,dy); let t=0;
+    for(let i=0;i<x.length;i++){x[i]^=ca[i];t+=x[i];}
+    if(t<total){total=t;best=x;}
+  }
+  let max=0;
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    let s=0;
+    for(let j=Math.max(0,y-2);j<=Math.min(h-1,y+2);j++)for(let i=Math.max(0,x-2);i<=Math.min(w-1,x+2);i++)s+=best[j*w+i];
+    max=Math.max(max,s);
+  }
+  return max;
+}
+const colorFar=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2])>COLOR_DISTANCE;
+
+// 일치 구간: 가장 긴 공통 구간을 찾고 양옆을 반복
+function matchingBlocks(a,b){
+  const out=[], todo=[[0,a.length,0,b.length]];
+  while(todo.length){
+    const [al,ah,bl,bh]=todo.pop(); let bi=al,bj=bl,k=0, prev=new Int32Array(bh-bl+1);
+    for(let i=al;i<ah;i++){
+      const cur=new Int32Array(bh-bl+1);
+      for(let j=bl;j<bh;j++) if(a[i]===b[j]){
+        const n=cur[j-bl+1]=prev[j-bl]+1;
+        if(n>k){k=n;bi=i-n+1;bj=j-n+1;}
+      }
+      prev=cur;
+    }
+    if(!k) continue;
+    out.push([bi,bj,k]);
+    todo.push([al,bi,bl,bj],[bi+k,ah,bj+k,bh]);
+  }
+  return out.sort((x,y)=>x[0]-y[0]);
+}
+
+const sameLine=ws=>ws.slice(1).every((b,i)=>{const a=ws[i], gap=b.x-a.x-a.w;
+  return Math.min(a.y+a.h,b.y+b.h)>Math.max(a.y,b.y)-6&&gap>=-4&&gap<30;});
+
+function union(ws){
+  const x=Math.min(...ws.map(v=>v.x)), y=Math.min(...ws.map(v=>v.y));
+  const w=Math.max(...ws.map(v=>v.x+v.w))-x, h=Math.max(...ws.map(v=>v.y+v.h))-y, m=new Uint8Array(w*h);
+  for(const v of ws)for(let j=0;j<v.h;j++)for(let i=0;i<v.w;i++) if(v.m[j*v.w+i]) m[(v.y-y+j)*w+v.x-x+i]=1;
+  return {w,h,m,n:m.reduce((s,v)=>s+v,0)};
+}
+
+function covers(thick,thin){
+  const w=Math.max(thick.w,thin.w)+4, h=Math.max(thick.h,thin.h)+4, big=new Uint8Array(w*h);
+  for(let y=0;y<thick.h;y++)for(let x=0;x<thick.w;x++) if(thick.m[y*thick.w+x])
+    for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++) big[(y+2+j)*w+x+2+i]=1;
+  let best=0;
+  for(let dy=1;dy<4;dy++)for(let dx=1;dx<4;dx++){
+    if(dy+thin.h>h||dx+thin.w>w) continue;
+    let s=0;
+    for(let y=0;y<thin.h;y++)for(let x=0;x<thin.w;x++) s+=thin.m[y*thin.w+x]&big[(y+dy)*w+x+dx];
+    best=Math.max(best,s/thin.n);
+  }
+  return best>.85;
+}
+
+function classify(before,after){
+  const a=union(before), b=union(after);
+  if(Math.abs(a.h-b.h)>3||Math.abs(a.w-b.w)>3) return ["내용"];
+  const ratio=b.n/a.n, kinds=[];
+  if(ratio>=BOLD_RATIO&&covers(b,a)) kinds.push("굵게");
+  else if(ratio<=1/BOLD_RATIO&&covers(a,b)) kinds.push("굵게 해제");
+  const mean=ws=>{const n=ws.reduce((s,v)=>s+v.n,0);return [0,1,2].map(k=>ws.reduce((s,v)=>s+v.color[k]*v.n,0)/n);};
+  if(colorFar(mean(before),mean(after))){
+    kinds.push("색상");
+    if(kinds.length===1&&mismatch(a,b)>=4) kinds.push("내용");
+  }
+  return kinds.length?kinds:["내용"];
+}
+
+function compareWords(oldW,newW,tolerance=4){
+  const samples=[];
+  const id=v=>{
+    for(let i=0;i<samples.length;i++)
+      if(mismatch(samples[i],v)<tolerance&&!colorFar(samples[i].color,v.color)) return i;
+    return samples.push(v)-1;
+  };
+  const a=oldW.map(id), b=newW.map(id), spans=[];
+  let i=0,j=0;
+  for(const [bi,bj,k] of [...matchingBlocks(a,b),[a.length,b.length,0]]){
+    if(bi>i||bj>j){
+      const last=spans[spans.length-1];
+      if(last&&i-last[1]<=3&&sameLine(oldW.slice(Math.max(last[0],last[1]-1),i+1))&&sameLine(newW.slice(Math.max(last[2],last[3]-1),j+1))){last[1]=bi;last[3]=bj;}
+      else spans.push([i,bi,j,bj]);
+    }
+    i=bi+k;j=bj+k;
+  }
+  return spans.map(([i1,i2,j1,j2])=>{
+    const before=oldW.slice(i1,i2), after=newW.slice(j1,j2);
+    return {kinds:!before.length?["추가"]:!after.length?["삭제"]:classify(before,after),old:before,new:after};
+  });
+}
+
+function lineBoxes(ws,pad=3){
+  const boxes=[];
+  for(const v of ws){
+    const last=boxes[boxes.length-1];
+    if(last&&v.y<last[3]&&v.y+v.h>last[1]&&v.x>=last[0]){
+      last[1]=Math.min(last[1],v.y);last[2]=Math.max(last[2],v.x+v.w);last[3]=Math.max(last[3],v.y+v.h);
+    } else boxes.push([v.x,v.y,v.x+v.w,v.y+v.h]);
+  }
+  return boxes.map(([a,b,c,d])=>[Math.max(0,a-pad),Math.max(0,b-pad),c+pad,d+pad]);
+}
+</script>
+
+<script>
+const $=id=>document.getElementById(id);
+const COLORS=["#dc0000","#0064dc","#00963c","#c86e00","#8c00b4"];
+let images=[], pages=null, changes=[];
+
+function el(tag,parent,text){const e=document.createElement(tag); if(text!=null) e.textContent=text; parent.appendChild(e); return e;}
+function canvas(w,h){const c=document.createElement("canvas"); c.width=w; c.height=h; return c;}
+function toCanvas(bitmap,x,w){
+  const c=canvas(w,bitmap.height), g=c.getContext("2d");
+  g.fillStyle="#fff"; g.fillRect(0,0,w,bitmap.height);
+  g.drawImage(bitmap,x,0,w,bitmap.height,0,0,w,bitmap.height);
+  return c;
+}
+const pixels=c=>c.getContext("2d").getImageData(0,0,c.width,c.height);
+
+async function add(files){
+  const list=[...files].filter(f=>f.type.startsWith("image/"));
+  if(!list.length) return;
+  try{
+    const loaded=await Promise.all(list.map(f=>createImageBitmap(f)));
+    images=[...images,...loaded].slice(-2);
+    build();
+  }catch(e){$("status").textContent="이미지를 읽을 수 없습니다: "+e.message;}
+}
+
+function build(){
+  let note="";
+  if(images.length===2) pages=images.map(b=>toCanvas(b,0,b.width));
+  else{
+    const full=toCanvas(images[0],0,images[0].width), {boxes,found}=splitPages(pixels(full));
+    pages=boxes.map(([x,w])=>toCanvas(images[0],x,w));
+    if(!found) note=" 페이지 영역을 찾지 못해 가운데에서 나눴습니다. 낱장 이미지라면 수정본을 추가로 넣으세요.";
+  }
+  run(note);
+}
+
+function run(note=""){
+  if(!pages) return;
+  $("status").textContent="분석 중…";
+  setTimeout(()=>{
+    const [a,b]=pages.map(c=>extractWords(pixels(c)));
+    changes=compareWords(a,b,+$("tol").value);
+    render();
+    $("status").textContent=(changes.length?`변경 ${changes.length}곳`:"변경 사항이 감지되지 않았습니다.")+
+      ` (글자 조각: 원본 ${a.length} / 수정본 ${b.length})`+note;
+    $("swap").hidden=$("ocr").hidden=false;
+    $("ocr").disabled=!changes.length;
+  },30);
+}
+
+function marked(page,side){
+  const c=canvas(page.width,page.height), g=c.getContext("2d");
+  g.drawImage(page,0,0); g.lineWidth=2; g.font="bold 16px sans-serif";
+  changes.forEach((ch,i)=>{
+    g.strokeStyle=g.fillStyle=COLORS[i%COLORS.length];
+    for(const [x1,y1,x2,y2] of lineBoxes(ch[side])){g.strokeRect(x1,y1,x2-x1,y2-y1); g.fillText(i+1,Math.max(0,x1-18),y2-3);}
+  });
+  return c;
+}
+function crop(page,[x1,y1,x2,y2],scale=3){
+  const w=Math.min(x2,page.width)-x1, h=Math.min(y2,page.height)-y1, c=canvas(w*scale,h*scale);
+  c.getContext("2d").drawImage(page,x1,y1,w,h,0,0,w*scale,h*scale);
+  return c;
+}
+
+function render(){
+  const root=$("result"); root.replaceChildren();
+  const both=el("div",root); both.className="pair";
+  [["원본","old"],["수정본","new"]].forEach(([name,side],i)=>{const d=el("div",both); el("b",d,name); d.appendChild(marked(pages[i],side));});
+  changes.forEach((ch,n)=>{
+    const card=el("div",root); card.className="card";
+    el("h3",card,`${n+1}. ${ch.kinds.join(" · ")}`+(ch.old.length&&ch.new.length?" 변경":""));
+    const pair=el("div",card); pair.className="pair";
+    [["원본","old"],["수정본","new"]].forEach(([name,side],i)=>{
+      const d=el("div",pair); el("small",d,name);
+      for(const box of lineBoxes(ch[side])) d.appendChild(crop(pages[i],box));
+      if(!ch[side].length) el("p",d,"(없음)");
+    });
+    ch.textNode=el("p",card);
+  });
+}
+
+async function ocr(){
+  const button=$("ocr"); button.disabled=true;
+  const current=changes;
+  try{
+    $("status").textContent="OCR 준비 중… (처음에는 한글 데이터를 내려받습니다)";
+    if(!window.Tesseract) await new Promise((ok,fail)=>{
+      const s=el("script",document.head); s.src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";
+      s.onload=ok; s.onerror=()=>{s.remove();fail(new Error("OCR 라이브러리를 내려받지 못했습니다"));};
+    });
+    const worker=await Tesseract.createWorker("kor+eng");
+    await worker.setParameters({tessedit_pageseg_mode:"7"});
+    const read=async(page,ws)=>{
+      const out=[];
+      for(const box of lineBoxes(ws)){
+        const c=crop(page,box), p=canvas(c.width+30,c.height+30), g=p.getContext("2d");
+        g.fillStyle="#fff"; g.fillRect(0,0,p.width,p.height); g.drawImage(c,15,15);
+        out.push((await worker.recognize(p)).data.text.trim());
+      }
+      return out.join(" ");
+    };
+    for(const ch of current){
+      const before=await read(pages[0],ch.old), after=await read(pages[1],ch.new), node=ch.textNode;
+      node.replaceChildren();
+      if(!ch.kinds.includes("내용")&&ch.old.length&&ch.new.length){node.textContent="해당 문구(OCR): "+after; continue;}
+      // 글자 단위 차이
+      const a=[...before], b=[...after]; let i=0,j=0;
+      el("span",node,"글자 비교(OCR): ");
+      for(const [bi,bj,k] of [...matchingBlocks(a,b),[a.length,b.length,0]]){
+        if(bi>i) el("del",node,a.slice(i,bi).join(""));
+        if(bj>j) el("ins",node,"["+b.slice(j,bj).join("")+"]");
+        el("span",node,a.slice(bi,bi+k).join(""));
+        i=bi+k; j=bj+k;
+      }
+    }
+    await worker.terminate();
+    $("status").textContent="OCR 완료";
+  }catch(e){
+    $("status").textContent="OCR 실패: "+(e.message||e)+" (위의 비교 결과는 그대로 사용할 수 있습니다)";
+    button.disabled=false;
+  }
+}
+
+$("file").onchange=e=>{add(e.target.files); e.target.value="";};
+$("tol").oninput=e=>$("tolv").textContent=e.target.value;
+$("tol").onchange=()=>run();
+$("swap").onclick=()=>{pages.reverse(); if(images.length===2) images.reverse(); run();};
+$("ocr").onclick=ocr;
+$("reset").onclick=()=>location.reload();
+document.addEventListener("paste",e=>add(e.clipboardData.files));
+for(const type of ["dragover","dragleave","drop"]) document.addEventListener(type,e=>{
+  e.preventDefault(); $("drop").classList.toggle("over",type==="dragover");
+  if(type==="drop") add(e.dataTransfer.files);
+});
+</script>
+</body>
+</html>
